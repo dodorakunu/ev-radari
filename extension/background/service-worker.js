@@ -35,6 +35,137 @@ import {
 // Prevents accidental duplicate concurrent LLM calls on double-clicks
 const inFlightLlmTasks = new Set();
 
+// Background real-tab detail scanner session (handles Sahibinden WAF when fetch() is blocked)
+let tabScanSession = null;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sendTabScanProgress(session) {
+  if (!session?.openerTabId) return;
+  chrome.tabs
+    .sendMessage(session.openerTabId, {
+      type: 'TAB_SCAN_PROGRESS',
+      progress: {
+        running: session.running,
+        done: session.done,
+        total: session.queue.length,
+        statusText: session.statusText,
+        warning: session.warning
+      }
+    })
+    .catch(() => {
+      // opener tab might be closed
+    });
+}
+
+function waitForWorkerTabReport(session, expectedId, timeoutMs = 18000) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (session.waiter?.expectedId === expectedId) {
+        session.waiter = null;
+      }
+      resolve({ status: 'timeout' });
+    }, timeoutMs);
+
+    session.waiter = {
+      expectedId: String(expectedId),
+      resolve: (payload) => {
+        clearTimeout(timer);
+        session.waiter = null;
+        resolve(payload);
+      }
+    };
+  });
+}
+
+async function runTabScanLoop(session) {
+  const baseDelay = Math.max(2500, Number(session.delayMs) || 3500);
+  let keepWorkerTabOpen = false;
+
+  try {
+    for (let i = 0; i < session.queue.length; i++) {
+      if (session.aborted) {
+        session.warning = session.warning || 'Tarama kullanıcı tarafından durduruldu.';
+        break;
+      }
+
+      const item = session.queue[i];
+      session.statusText = `Sekmede okunuyor (${i + 1}/${session.queue.length}): ${(item.title || '').slice(0, 36)}...`;
+      sendTabScanProgress(session);
+
+      const reportPromise = waitForWorkerTabReport(session, item.id, 18000);
+
+      try {
+        if (!session.workerTabId) {
+          const created = await chrome.tabs.create({ url: item.url, active: false });
+          session.workerTabId = created.id;
+        } else {
+          await chrome.tabs.update(session.workerTabId, { url: item.url });
+        }
+      } catch {
+        // Worker tab may have been closed manually; recreate once if not aborted
+        if (session.aborted) break;
+        const created = await chrome.tabs.create({ url: item.url, active: false });
+        session.workerTabId = created.id;
+      }
+
+      const outcome = await reportPromise;
+      if (session.aborted) break;
+
+      if (outcome.status === 'detail' && outcome.ok) {
+        session.done++;
+      } else if (outcome.status === 'challenge') {
+        keepWorkerTabOpen = true;
+        session.warning =
+          'Sahibinden güvenlik doğrulaması açıldı. Tarama duraklatıldı — açılan sekmede doğrulamayı tamamlayıp devam edebilirsiniz.';
+        if (session.workerTabId) {
+          chrome.tabs.update(session.workerTabId, { active: true }).catch(() => {});
+        }
+        break;
+      } else if (outcome.status === 'tab_closed') {
+        session.warning = 'Tarama sekmesi kapatıldığı için işlem durduruldu.';
+        break;
+      } else {
+        session.failed++;
+      }
+
+      sendTabScanProgress(session);
+
+      if (i < session.queue.length - 1 && !session.aborted) {
+        const jitter = Math.round(baseDelay * (0.9 + Math.random() * 0.35));
+        await sleep(jitter);
+      }
+    }
+  } finally {
+    const tabToClose = !keepWorkerTabOpen ? session.workerTabId : null;
+    session.running = false;
+    session.workerTabId = null;
+    if (session.done > 0 && !session.warning) {
+      session.statusText = `${session.done} ilanın detayı gerçek sekme üzerinden başarıyla okundu.`;
+    } else if (session.done === 0 && !session.warning) {
+      session.warning =
+        'İlan detayı okunamadı (sayfa zaman aşımına uğradı veya giriş/doğrulama gerektiriyor olabilir). İlanı normal sekmede açarak kontrol edebilirsiniz.';
+    }
+    sendTabScanProgress(session);
+    if (tabToClose) {
+      chrome.tabs.remove(tabToClose).catch(() => {});
+    }
+    if (tabScanSession === session) {
+      tabScanSession = null;
+    }
+  }
+}
+
+chrome.tabs.onRemoved.addListener((removedTabId) => {
+  if (tabScanSession && tabScanSession.workerTabId === removedTabId) {
+    tabScanSession.workerTabId = null;
+    tabScanSession.aborted = true;
+    tabScanSession.waiter?.resolve({ status: 'tab_closed' });
+  }
+});
+
 async function getStorage(keys) {
   return chrome.storage.local.get(keys);
 }
@@ -611,6 +742,58 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     try {
       switch (message?.type) {
+        case 'TAB_SCAN_START': {
+          const queue = Array.isArray(message.listings)
+            ? message.listings.filter((l) => l?.id && l?.url)
+            : [];
+          if (queue.length === 0) {
+            sendResponse({ ok: false, error: 'Taranacak ilan bulunamadı.' });
+            break;
+          }
+          // Stop any previous scan cleanly
+          if (tabScanSession?.running) {
+            tabScanSession.aborted = true;
+            tabScanSession.waiter?.resolve({ status: 'aborted' });
+          }
+          const settings = await getSettings();
+          const session = {
+            running: true,
+            aborted: false,
+            openerTabId: sender?.tab?.id || null,
+            workerTabId: null,
+            queue,
+            done: 0,
+            failed: 0,
+            delayMs: message.delayMs || settings.detailScanDelayMs || 3500,
+            statusText: `Gerçek sekme taraması başlatılıyor (0/${queue.length})...`,
+            warning: '',
+            waiter: null
+          };
+          tabScanSession = session;
+          runTabScanLoop(session);
+          sendResponse({ ok: true, total: queue.length });
+          break;
+        }
+        case 'TAB_SCAN_STOP': {
+          if (tabScanSession) {
+            tabScanSession.aborted = true;
+            tabScanSession.waiter?.resolve({ status: 'aborted' });
+          }
+          sendResponse({ ok: true });
+          break;
+        }
+        case 'TAB_SCAN_PAGE_REPORT': {
+          const senderTabId = sender?.tab?.id;
+          if (tabScanSession && tabScanSession.workerTabId === senderTabId && tabScanSession.waiter) {
+            tabScanSession.waiter.resolve({
+              status: message.pageType || 'other',
+              ok: Boolean(message.ok),
+              listingId: message.listingId || null
+            });
+          }
+          sendResponse({ ok: true });
+          break;
+        }
         case 'GET_STATE': {
           const state = await getAllState();
           sendResponse({

@@ -1,7 +1,6 @@
-import { DEFAULT_SETTINGS } from '../lib/constants.js';
+import { DEFAULT_SETTINGS, STORAGE_KEYS } from '../lib/constants.js';
 import {
   detectPageType,
-  detectProtectionPage,
   parseDetailPageDocument,
   parseHtmlString,
   parseSearchPageDocument
@@ -57,9 +56,10 @@ class EvRadariController {
     this.ui = new EvRadariUI({
       onFilterChange: () => this.renderInlineBadges(),
       onRunLlmFilter: (query, ids) => this.runLlmFilter(query, ids),
-      onScanDetails: (ids) => this.scanListingDetails(ids),
+      onScanDetails: (ids, modeOverride) => this.scanListingDetails(ids, modeOverride),
       onStopScan: () => {
         this.scanAborted = true;
+        sendMsg({ type: 'TAB_SCAN_STOP' }).catch(() => {});
       },
       onFetchSingleDetail: (id) => this.scanListingDetails([id]),
       onToggleFavorite: (id) => this.toggleFavorite(id),
@@ -137,6 +137,31 @@ class EvRadariController {
       } else if (msg?.type === 'OPEN_PANEL') {
         this.ui.open(msg.tab || 'listings');
         sendResponse({ ok: true });
+      } else if (msg?.type === 'TAB_SCAN_PROGRESS' && msg.progress) {
+        this.ui.setState({ scanProgress: msg.progress });
+        if (!msg.progress.running || msg.progress.done > 0) {
+          this.syncStateFromBackground().then(() => this.renderInlineBadges());
+        }
+        sendResponse({ ok: true });
+      }
+    });
+
+    // Live cross-tab sync: if any other tab captures a listing detail, update this tab immediately!
+    let syncTimer = null;
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== 'local') return;
+      if (
+        changes[STORAGE_KEYS.LISTINGS] ||
+        changes[STORAGE_KEYS.NOTIFICATIONS] ||
+        changes[STORAGE_KEYS.FAVORITES] ||
+        changes[STORAGE_KEYS.SETTINGS] ||
+        changes[STORAGE_KEYS.API_USAGE]
+      ) {
+        clearTimeout(syncTimer);
+        syncTimer = setTimeout(async () => {
+          await this.syncStateFromBackground();
+          this.renderInlineBadges();
+        }, 250);
       }
     });
   }
@@ -168,10 +193,21 @@ class EvRadariController {
   }
 
   async captureCurrentPage() {
-    const pageType = detectPageType(document, location.href);
+    let pageType = detectPageType(document, location.href);
+
+    // If URL is a detail page but DOM hasn't finished hydrating yet, wait briefly
+    if (pageType === 'other' && /\/ilan\/.*\/detay/i.test(location.pathname)) {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await sleep(250);
+        pageType = detectPageType(document, location.href);
+        if (pageType !== 'other') break;
+      }
+    }
+
     this.currentPageType = pageType;
 
     if (pageType === 'challenge') {
+      sendMsg({ type: 'TAB_SCAN_PAGE_REPORT', pageType: 'challenge', ok: false }).catch(() => {});
       return;
     }
 
@@ -231,7 +267,7 @@ class EvRadariController {
       this.renderInlineBadges();
     } else if (pageType === 'detail') {
       const detailData = parseDetailPageDocument(document, location.href);
-      if (detailData.listing?.id) {
+      if (detailData.listing?.id && detailData.listing?.hasDetail) {
         this.currentPageIds = new Set([detailData.listing.id]);
         this.currentCoordinates = detailData.listing.coordinates || null;
 
@@ -240,6 +276,12 @@ class EvRadariController {
           listings: [detailData.listing],
           markAsSeen: true
         });
+        sendMsg({
+          type: 'TAB_SCAN_PAGE_REPORT',
+          pageType: 'detail',
+          ok: true,
+          listingId: detailData.listing.id
+        }).catch(() => {});
         await this.syncStateFromBackground();
 
         const enriched = this.enrichedListings.find((l) => l.id === detailData.listing.id);
@@ -271,7 +313,11 @@ class EvRadariController {
             });
           }
         }
+      } else {
+        sendMsg({ type: 'TAB_SCAN_PAGE_REPORT', pageType: 'other', ok: false }).catch(() => {});
       }
+    } else if (/\/ilan\/.*\/detay/i.test(location.pathname)) {
+      sendMsg({ type: 'TAB_SCAN_PAGE_REPORT', pageType: 'other', ok: false }).catch(() => {});
     }
   }
 
@@ -362,7 +408,36 @@ class EvRadariController {
     });
   }
 
-  async scanListingDetails(listingIds = []) {
+  async startRealTabScan(queue = []) {
+    if (!queue.length) return;
+    this.ui.setState({
+      scanProgress: {
+        running: true,
+        done: 0,
+        total: queue.length,
+        statusText: `Gerçek sekme üzerinden tarama başlatılıyor (0/${queue.length})...`,
+        warning: ''
+      }
+    });
+    const res = await sendMsg({
+      type: 'TAB_SCAN_START',
+      listings: queue.map((l) => ({ id: l.id, url: l.url, title: l.title })),
+      delayMs: this.settings.detailScanDelayMs || 3500
+    });
+    if (!res?.ok) {
+      this.ui.setState({
+        scanProgress: {
+          running: false,
+          done: 0,
+          total: queue.length,
+          statusText: '',
+          warning: res?.error || 'Sekme taraması başlatılamadı.'
+        }
+      });
+    }
+  }
+
+  async scanListingDetails(listingIds = [], modeOverride = null) {
     if (!listingIds.length) return;
     this.scanAborted = false;
 
@@ -370,12 +445,20 @@ class EvRadariController {
     const queue = listingIds.map((id) => byId.get(String(id))).filter((l) => l?.url);
     if (queue.length === 0) return;
 
+    const mode = modeOverride || this.settings.detailScanMode || 'auto';
+
+    // Direct real-tab navigation mode (most reliable on Sahibinden WAF)
+    if (mode === 'tab') {
+      await this.startRealTabScan(queue);
+      return;
+    }
+
     this.ui.setState({
       scanProgress: {
         running: true,
         done: 0,
         total: queue.length,
-        statusText: `0 / ${queue.length} ilan taranıyor...`,
+        statusText: `0 / ${queue.length} ilan hızlı taranıyor...`,
         warning: ''
       }
     });
@@ -407,20 +490,9 @@ class EvRadariController {
           headers: { Accept: 'text/html,application/xhtml+xml' }
         });
         const html = await res.text();
+        const parsed = parseHtmlString(html, item.url, null, res.status);
 
-        if (detectProtectionPage(html, res.status)) {
-          warning =
-            'Sahibinden güvenlik doğrulaması veya hız sınırı algılandı. Hesabınızı korumak için tarama duraklatıldı; ilanları normal sekmede açarak devam edebilirsiniz.';
-          break;
-        }
-
-        const parsed = parseHtmlString(html, item.url);
-        if (parsed.pageType === 'challenge') {
-          warning =
-            'Güvenlik doğrulama sayfası algılandı, otomatik tarama duraklatıldı. İlanı normal sekmede açabilirsiniz.';
-          break;
-        }
-        if (parsed.pageType === 'detail' && parsed.listing?.id) {
+        if (parsed.pageType === 'detail' && parsed.listing?.id && parsed.listing?.hasDetail) {
           await sendMsg({
             type: 'UPSERT_LISTINGS',
             listings: [parsed.listing],
@@ -429,14 +501,35 @@ class EvRadariController {
           done++;
           await this.syncStateFromBackground();
           this.renderInlineBadges();
+        } else {
+          // Sahibinden blocked background fetch() (e.g. HTTP 403 / navigation check) -> auto-fallback to real tab!
+          if (mode === 'auto' && !this.scanAborted) {
+            const remaining = queue.slice(i);
+            this.ui.setState({
+              scanProgress: {
+                running: true,
+                done,
+                total: queue.length,
+                statusText: `Hızlı okuma engellendi (HTTP ${res.status}), otomatik gerçek sekme moduna geçiliyor...`,
+                warning: ''
+              }
+            });
+            await this.startRealTabScan(remaining);
+            return;
+          }
+          warning = `Arka plan isteği reddedildi (HTTP ${res.status}). "Sekmede Tara" butonunu kullanarak gerçek tarayıcı sekmesinden okuyabilirsiniz.`;
+          break;
         }
       } catch (err) {
+        if (mode === 'auto' && !this.scanAborted) {
+          await this.startRealTabScan(queue.slice(i));
+          return;
+        }
         warning = `İlan okunurken ağ hatası: ${err?.message || 'Bağlantı kesildi'}`;
         break;
       }
 
       if (i < queue.length - 1 && !this.scanAborted) {
-        // Polite jittered wait (baseDelay +/- 20%)
         const jitter = Math.round(baseDelay * (0.85 + Math.random() * 0.35));
         await sleep(jitter);
       }
@@ -455,7 +548,7 @@ class EvRadariController {
   }
 
   async runOnVisitCheck() {
-    if (this.visitCheckRan || this.currentPageType === 'challenge') return;
+    if (this.visitCheckRan || this.currentPageType === 'challenge' || document.visibilityState === 'hidden') return;
     this.visitCheckRan = true;
 
     // Remind user once if there are already unread matches waiting
@@ -517,15 +610,9 @@ class EvRadariController {
           headers: { Accept: 'text/html,application/xhtml+xml' }
         });
         const html = await res.text();
-
-        if (detectProtectionPage(html, res.status)) {
-          stoppedReason = 'Sahibinden doğrulama sayfası algılandı, otomatik kontrol bekletildi.';
-          break;
-        }
-
-        const parsed = parseHtmlString(html, prof.checkUrl);
+        const parsed = parseHtmlString(html, prof.checkUrl, null, res.status);
         if (parsed.pageType === 'challenge') {
-          stoppedReason = 'Güvenlik doğrulaması algılandı, kontrol duraklatıldı.';
+          stoppedReason = `Sahibinden arka plan kontrolünü engelledi (HTTP ${res.status}); arama sayfasını normal açtığınızda kontrol otomatik devam eder.`;
           break;
         }
 

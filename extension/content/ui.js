@@ -373,7 +373,10 @@ export class EvRadariUI {
             scan.running
               ? `<button class="er-btn er-btn-danger" id="er-stop-scan-btn">⏹ Taramayı Durdur (${scan.done}/${scan.total})</button>`
               : `<button class="er-btn er-btn-primary" id="er-start-scan-btn" ${missingDetails.length === 0 ? 'disabled' : ''}>
-                  ▶ Eksik Detayları Tara (${Math.min(missingDetails.length, this.state.settings.detailScanBatchSize || 10)} ilan)
+                  ▶ Eksik Detayları Tara (${Math.min(missingDetails.length, this.state.settings.detailScanBatchSize || 10)})
+                </button>
+                <button class="er-btn" id="er-start-tab-scan-btn" ${missingDetails.length === 0 ? 'disabled' : ''} title="Arka planda tek bir gerçek sekme açıp okuyarak Sahibinden fetch engeline takılmaz">
+                  🗂️ Sekmede Tara
                 </button>`
           }
           <select class="er-select" id="er-scope-select" style="width:auto">
@@ -486,6 +489,10 @@ export class EvRadariUI {
     body.querySelector('#er-start-scan-btn')?.addEventListener('click', () => {
       const batch = missingDetails.slice(0, this.state.settings.detailScanBatchSize || 10).map((l) => l.id);
       this.handlers.onScanDetails?.(batch);
+    });
+    body.querySelector('#er-start-tab-scan-btn')?.addEventListener('click', () => {
+      const batch = missingDetails.slice(0, this.state.settings.detailScanBatchSize || 10).map((l) => l.id);
+      this.handlers.onScanDetails?.(batch, 'tab');
     });
     body.querySelector('#er-stop-scan-btn')?.addEventListener('click', () => {
       this.handlers.onStopScan?.();
@@ -1237,6 +1244,14 @@ export class EvRadariUI {
             </select>
           </div>
           <div class="er-field">
+            <label class="er-label">Detay Tarama Yöntemi</label>
+            <select class="er-select" id="er-s-scan-mode">
+              <option value="auto" ${(s.detailScanMode || 'auto') === 'auto' ? 'selected' : ''}>Otomatik (Önce Hızlı, Engellenirse Sekmede)</option>
+              <option value="tab" ${s.detailScanMode === 'tab' ? 'selected' : ''}>Her Zaman Gerçek Sekmede Tara (En Güvenilir)</option>
+              <option value="fetch" ${s.detailScanMode === 'fetch' ? 'selected' : ''}>Sadece Arka Plan Fetch</option>
+            </select>
+          </div>
+          <div class="er-field">
             <label class="er-label">Detay Tarama Gecikmesi (ms)</label>
             <input class="er-input" type="number" min="2000" max="10000" step="500" id="er-s-delay" value="${s.detailScanDelayMs || 3500}" />
           </div>
@@ -1311,6 +1326,7 @@ export class EvRadariUI {
       compactPromptMode: Boolean(body.querySelector('#er-s-compact-prompt')?.checked),
       inPageHotkey: body.querySelector('#er-s-hotkey')?.value || 'Alt+E',
       theme: body.querySelector('#er-s-theme')?.value || 'dark',
+      detailScanMode: body.querySelector('#er-s-scan-mode')?.value || 'auto',
       detailScanDelayMs: Math.max(2000, Number(body.querySelector('#er-s-delay')?.value) || 3500),
       similarityThreshold: Math.max(40, Math.min(95, Number(body.querySelector('#er-s-sim')?.value) || 65)),
       autoCheckOnVisit: Boolean(body.querySelector('#er-s-autocheck')?.checked),

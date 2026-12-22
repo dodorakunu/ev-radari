@@ -39,6 +39,7 @@ export const DEFAULT_SETTINGS = {
   theme: 'dark', // 'dark' | 'light'
 
   // Hybrid Detail Scanning
+  detailScanMode: 'auto', // 'auto' (fetch -> fallback tab) | 'tab' (always real tab) | 'fetch'
   detailScanDelayMs: 3500, // polite delay between requests
   detailScanBatchSize: 10,
 

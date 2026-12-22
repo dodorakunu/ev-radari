@@ -88,6 +88,57 @@ test('detectProtectionPage identifies Cloudflare/429 challenges and ignores vali
 
   const challengeDoc = parser.parseFromString(CLOUDFLARE_CHALLENGE_HTML);
   assert.equal(detectPageType(challengeDoc, 'https://www.sahibinden.com/'), 'challenge');
+  // Even if URL looks like /detay, a Cloudflare challenge must be detected as challenge (never empty detail)
+  assert.equal(
+    detectPageType(challengeDoc, 'https://www.sahibinden.com/ilan/emlak-1182001001/detay'),
+    'challenge'
+  );
+});
+
+test('detectProtectionPage does NOT false-positive on valid Sahibinden detail HTML containing reCAPTCHA/Turnstile scripts', () => {
+  const realWorldDetailHtml = DETAIL_MIDDLE_FLOOR_HTML.replace(
+    '</head>',
+    '<script src="https://www.google.com/recaptcha/api.js">var x="g-recaptcha cf-turnstile challenge-platform";</script></head>'
+  );
+  assert.equal(detectProtectionPage(realWorldDetailHtml, 200), false);
+
+  const parsed = parseHtmlString(
+    realWorldDetailHtml,
+    'https://www.sahibinden.com/ilan/emlak-1182001001/detay',
+    MiniDOMParser,
+    200
+  );
+  assert.equal(parsed.pageType, 'detail');
+  assert.equal(parsed.listing.hasDetail, true);
+  assert.equal(parsed.listing.floorRaw, '3');
+  assert.equal(parsed.listing.totalFloorsNum, 4);
+});
+
+test('parseDetailPageDocument falls back to #gaPageViewTrackingJson when info list is missing', () => {
+  const trackingJson = JSON.stringify({
+    customVars: [
+      { name: 'Bulunduğu Kat', value: '5' },
+      { name: 'Kat Sayısı', value: '5' },
+      { name: 'Oda Sayısı', value: '3+1' },
+      { name: 'm² (Net)', value: '125' },
+      { name: 'loc2', value: 'Ankara' },
+      { name: 'loc3', value: 'Çankaya' },
+      { name: 'loc5', value: 'Yaşamkent Mah.' }
+    ]
+  }).replace(/"/g, '&quot;');
+
+  const html = `<!doctype html><html><body>
+    <div id="gaPageViewTrackingJson" data-json="${trackingJson}"></div>
+    <div class="classifiedDetailTitle"><h1>Yaşamkent 3+1</h1></div>
+  </body></html>`;
+
+  const parsed = parseHtmlString(html, 'https://www.sahibinden.com/ilan/emlak-1234567890/detay', MiniDOMParser, 200);
+  assert.equal(parsed.pageType, 'detail');
+  assert.equal(parsed.listing.hasDetail, true);
+  assert.equal(parsed.listing.floorRaw, '5');
+  assert.equal(parsed.listing.totalFloorsNum, 5);
+  assert.equal(parsed.listing.city, 'Ankara');
+  assert.equal(parsed.listing.district, 'Çankaya');
 });
 
 test('mergeListingRecords preserves detail data and tracks price drops', () => {

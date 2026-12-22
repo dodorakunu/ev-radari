@@ -81,38 +81,70 @@ export function canonicalizeSahibindenUrl(href = '', baseUrl = 'https://www.sahi
   }
 }
 
+function stripNonVisibleHtml(html = '') {
+  return String(html || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ');
+}
+
+function hasValidSahibindenDom(doc) {
+  if (!doc) return false;
+  return Boolean(
+    doc.querySelector('#searchResultsTable') ||
+      doc.querySelector('tr.searchResultsItem') ||
+      doc.querySelector('ul.classifiedInfoList') ||
+      doc.querySelector('#classifiedDetail') ||
+      doc.querySelector('.classifiedDetailTitle') ||
+      doc.querySelector('#classifiedDescription') ||
+      doc.querySelector('#gaPageViewTrackingJson')
+  );
+}
+
 export function detectProtectionPage(htmlOrText = '', status = 200, doc = null) {
   if (status === 403 || status === 429 || status === 503) {
     return true;
   }
   if (doc) {
-    const hasKnownContent =
-      Boolean(doc.querySelector('#searchResultsTable')) ||
-      Boolean(doc.querySelector('tr.searchResultsItem')) ||
-      Boolean(doc.querySelector('ul.classifiedInfoList')) ||
-      Boolean(doc.querySelector('#classifiedDetail'));
-    if (hasKnownContent) return false;
+    if (hasValidSahibindenDom(doc)) return false;
+    const titleText = doc.querySelector('title')?.textContent || '';
+    const bodyText = (doc.body?.textContent || '').slice(0, 2000);
+    const norm = normalizeTurkish(`${titleText} ${bodyText}`);
+    return PROTECTION_MARKERS.some((marker) => norm.includes(normalizeTurkish(marker)));
   }
-  const norm = normalizeTurkish(htmlOrText);
+
+  // Raw HTML fallback: never trigger false positive if valid Sahibinden detail/search markers exist
+  if (
+    /id=["']?(classifiedDetail|searchResultsTable|classifiedDescription|gaPageViewTrackingJson)["']?|class=["'][^"']*classifiedInfoList/i.test(
+      htmlOrText
+    )
+  ) {
+    return false;
+  }
+  const visibleText = stripNonVisibleHtml(htmlOrText).replace(/<[^>]+>/g, ' ').slice(0, 3500);
+  const norm = normalizeTurkish(visibleText);
   return PROTECTION_MARKERS.some((marker) => norm.includes(normalizeTurkish(marker)));
 }
 
 export function detectPageType(doc, url = '') {
   if (!doc) return 'other';
-  const hasDetail =
-    Boolean(doc.querySelector('ul.classifiedInfoList')) ||
-    Boolean(doc.querySelector('#classifiedDetail')) ||
-    /\/ilan\/.*-\d+\/detay/i.test(url);
-  if (hasDetail) return 'detail';
 
-  const hasSearch =
-    Boolean(doc.querySelector('#searchResultsTable')) ||
-    Boolean(doc.querySelector('tr.searchResultsItem'));
+  // Require real detail DOM markers (do not rely solely on URL regex, which masks challenge/error pages)
+  const hasDetailDom = Boolean(
+    doc.querySelector('ul.classifiedInfoList') ||
+      doc.querySelector('#classifiedDetail') ||
+      doc.querySelector('.classifiedDetailTitle') ||
+      doc.querySelector('#classifiedDescription') ||
+      doc.querySelector('#gaPageViewTrackingJson')
+  );
+  if (hasDetailDom) return 'detail';
+
+  const hasSearch = Boolean(
+    doc.querySelector('#searchResultsTable') || doc.querySelector('tr.searchResultsItem')
+  );
   if (hasSearch) return 'search';
 
-  const titleText = doc.querySelector('title')?.textContent || '';
-  const bodySnippet = (doc.body?.textContent || '').slice(0, 1500);
-  if (detectProtectionPage(`${titleText} ${bodySnippet}`, 200, doc)) {
+  if (detectProtectionPage('', 200, doc)) {
     return 'challenge';
   }
 
@@ -401,20 +433,55 @@ export function parseSearchPageDocument(doc, pageUrl = 'https://www.sahibinden.c
   };
 }
 
+function extractTrackingJsonAttributes(doc) {
+  const result = {};
+  const el = doc.querySelector('#gaPageViewTrackingJson');
+  const raw = el?.getAttribute('data-json') || '';
+  if (!raw) return result;
+  try {
+    const parsed = JSON.parse(raw);
+    const customVars = Array.isArray(parsed?.customVars) ? parsed.customVars : [];
+    for (const item of customVars) {
+      if (item?.name && item?.value !== undefined && item?.value !== null && item?.value !== '') {
+        result[cleanText(String(item.name))] = cleanText(String(item.value));
+      }
+    }
+  } catch {
+    // ignore malformed tracking JSON
+  }
+  return result;
+}
+
 export function parseDetailPageDocument(doc, pageUrl = 'https://www.sahibinden.com/') {
   const attrMap = {};
   const attrNormMap = {};
 
-  const infoItems = Array.from(doc.querySelectorAll('ul.classifiedInfoList li'));
+  // 1. Primary source: ul.classifiedInfoList li (resilient to span / a / plain-text children)
+  const infoItems = Array.from(doc.querySelectorAll('ul.classifiedInfoList li, .classifiedInfoList li'));
   for (const li of infoItems) {
-    const keyEl = li.querySelector('strong');
-    const valEl = li.querySelector('span');
-    if (!keyEl || !valEl) continue;
+    const keyEl = li.querySelector('strong, dt, .label');
+    if (!keyEl) continue;
     const key = cleanText(keyEl.textContent || '');
-    const val = cleanText(valEl.textContent || '');
     if (!key) continue;
+
+    const valEl = li.querySelector('span, dd, a');
+    let val = valEl ? cleanText(valEl.textContent || '') : '';
+    if (!val) {
+      val = cleanText((li.textContent || '').replace(keyEl.textContent || '', ''));
+    }
+    if (!val) continue;
     attrMap[key] = val;
     attrNormMap[normalizeTurkish(key)] = val;
+  }
+
+  // 2. Fallback source: Sahibinden embedded #gaPageViewTrackingJson customVars
+  const trackingAttrs = extractTrackingJsonAttributes(doc);
+  for (const [k, v] of Object.entries(trackingAttrs)) {
+    const nk = normalizeTurkish(k);
+    if (!attrNormMap[nk]) {
+      attrMap[k] = v;
+      attrNormMap[nk] = v;
+    }
   }
 
   const getAttr = (...keys) => {
@@ -446,13 +513,13 @@ export function parseDetailPageDocument(doc, pageUrl = 'https://www.sahibinden.c
   }
   const parsedPrice = parseTurkishPrice(priceSource);
 
-  // Location breadcrumbs under .classifiedInfo h2 a
+  // Location breadcrumbs under .classifiedInfo h2 a (fallback to tracking customVars)
   const locLinks = Array.from(doc.querySelectorAll('.classifiedInfo h2 a'))
     .map((a) => cleanText(a.textContent || ''))
     .filter(Boolean);
-  const city = locLinks[0] || '';
-  const district = locLinks[1] || '';
-  const neighborhood = locLinks[2] || '';
+  const city = locLinks[0] || getAttr('loc2', 'İl') || '';
+  const district = locLinks[1] || getAttr('loc3', 'İlçe') || '';
+  const neighborhood = locLinks[2] || getAttr('loc5', 'loc4', 'Mahalle') || '';
   const locationText = [city, district, neighborhood].filter(Boolean).join(' / ');
 
   // Description
@@ -502,6 +569,11 @@ export function parseDetailPageDocument(doc, pageUrl = 'https://www.sahibinden.c
   const buildingAge = getAttr('Bina Yaşı');
   const duesRaw = getAttr('Aidat (TL)', 'Aidat');
 
+  const hasRealDetailData =
+    Object.keys(attrMap).length > 0 ||
+    description.length > 0 ||
+    Boolean(floorRaw || totalFloorsRaw || buildingAge);
+
   const listing = {
     id,
     url: canonicalizeSahibindenUrl(pageUrl),
@@ -542,19 +614,22 @@ export function parseDetailPageDocument(doc, pageUrl = 'https://www.sahibinden.c
     attributes: attrMap,
     coordinates,
     thumbnail,
-    hasDetail: true,
-    detailFetchedAt: Date.now(),
+    hasDetail: hasRealDetailData,
+    detailFetchedAt: hasRealDetailData ? Date.now() : 0,
     capturedAt: Date.now()
   };
 
   return {
-    pageType: 'detail',
+    pageType: hasRealDetailData ? 'detail' : 'other',
     pageUrl,
     listing
   };
 }
 
-export function parseHtmlString(html = '', pageUrl = 'https://www.sahibinden.com/', domParserCtor = null) {
+export function parseHtmlString(html = '', pageUrl = 'https://www.sahibinden.com/', domParserCtor = null, status = 200) {
+  if (status === 403 || status === 429 || status === 503) {
+    return { pageType: 'challenge', status, listings: [], listing: null };
+  }
   const Parser = domParserCtor || (typeof DOMParser !== 'undefined' ? DOMParser : null);
   if (!Parser) {
     throw new Error('DOMParser bulunamadı');
@@ -563,7 +638,7 @@ export function parseHtmlString(html = '', pageUrl = 'https://www.sahibinden.com
   const doc = parser.parseFromString(html, 'text/html');
   const pageType = detectPageType(doc, pageUrl);
   if (pageType === 'challenge') {
-    return { pageType: 'challenge', listings: [], listing: null };
+    return { pageType: 'challenge', status, listings: [], listing: null };
   }
   if (pageType === 'detail') {
     return parseDetailPageDocument(doc, pageUrl);
@@ -571,7 +646,7 @@ export function parseHtmlString(html = '', pageUrl = 'https://www.sahibinden.com
   if (pageType === 'search') {
     return parseSearchPageDocument(doc, pageUrl);
   }
-  return { pageType: 'other', listings: [], listing: null };
+  return { pageType: 'other', status, listings: [], listing: null };
 }
 
 export function mergeListingRecords(existing, incoming) {
