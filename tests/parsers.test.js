@@ -26,9 +26,13 @@ test('parseTurkishPrice parses TL, USD and EUR properly', () => {
   assert.equal(parseTurkishPrice('250.000 €').currency, 'EUR');
 });
 
-test('parseHtmlString parses Sahibinden Ankara search results and skips native ads', () => {
+test('parseHtmlString parses Sahibinden Ankara search results even when #gaPageViewTrackingJson exists on the page', () => {
+  const searchWithTracking = ANKARA_SEARCH_HTML.replace(
+    '<body>',
+    '<body><div id="gaPageViewTrackingJson" data-json="{}"></div>'
+  );
   const res = parseHtmlString(
-    ANKARA_SEARCH_HTML,
+    searchWithTracking,
     'https://www.sahibinden.com/satilik-daire/ankara-cankaya?price_max=6000000',
     MiniDOMParser
   );

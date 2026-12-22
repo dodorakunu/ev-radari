@@ -96,8 +96,7 @@ function hasValidSahibindenDom(doc) {
       doc.querySelector('ul.classifiedInfoList') ||
       doc.querySelector('#classifiedDetail') ||
       doc.querySelector('.classifiedDetailTitle') ||
-      doc.querySelector('#classifiedDescription') ||
-      doc.querySelector('#gaPageViewTrackingJson')
+      doc.querySelector('#classifiedDescription')
   );
 }
 
@@ -115,7 +114,7 @@ export function detectProtectionPage(htmlOrText = '', status = 200, doc = null) 
 
   // Raw HTML fallback: never trigger false positive if valid Sahibinden detail/search markers exist
   if (
-    /id=["']?(classifiedDetail|searchResultsTable|classifiedDescription|gaPageViewTrackingJson)["']?|class=["'][^"']*classifiedInfoList/i.test(
+    /id=["']?(classifiedDetail|searchResultsTable|classifiedDescription)["']?|class=["'][^"']*(classifiedInfoList|searchResultsItem)/i.test(
       htmlOrText
     )
   ) {
@@ -129,20 +128,24 @@ export function detectProtectionPage(htmlOrText = '', status = 200, doc = null) 
 export function detectPageType(doc, url = '') {
   if (!doc) return 'other';
 
-  // Require real detail DOM markers (do not rely solely on URL regex, which masks challenge/error pages)
+  // 1. Check search page FIRST (search pages also contain site-wide elements like #gaPageViewTrackingJson)
+  const hasSearch = Boolean(
+    doc.querySelector('#searchResultsTable') ||
+      doc.querySelector('tr.searchResultsItem') ||
+      doc.querySelector('.searchResultsRowClass')
+  );
+  if (hasSearch) return 'search';
+
+  // 2. Detail page: require genuine detail DOM markers
+  const isDetailUrl = /\/ilan\/.*\/detay/i.test(url);
   const hasDetailDom = Boolean(
     doc.querySelector('ul.classifiedInfoList') ||
       doc.querySelector('#classifiedDetail') ||
       doc.querySelector('.classifiedDetailTitle') ||
       doc.querySelector('#classifiedDescription') ||
-      doc.querySelector('#gaPageViewTrackingJson')
+      (isDetailUrl && doc.querySelector('#gaPageViewTrackingJson'))
   );
   if (hasDetailDom) return 'detail';
-
-  const hasSearch = Boolean(
-    doc.querySelector('#searchResultsTable') || doc.querySelector('tr.searchResultsItem')
-  );
-  if (hasSearch) return 'search';
 
   if (detectProtectionPage('', 200, doc)) {
     return 'challenge';
