@@ -1,0 +1,13 @@
+{
+  "name": "ev-radari-emlak-asistani",
+  "version": "1.0.0",
+  "description": "Sahibinden.com için LLM destekli ev bulma, en üst kat/kırmızı bayrak analizi, bölge raporu ve benzer ilan bildirim eklentisi",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "icons": "node scripts/generate-icons.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
